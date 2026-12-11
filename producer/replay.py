@@ -1,9 +1,12 @@
-"""Read Ethereum transactions from Parquet and preview them as JSON."""
+"""Preview Ethereum transactions from Parquet or replay them to Kafka."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from itertools import islice
@@ -67,9 +70,63 @@ def _non_negative_integer(value: str) -> int:
     return parsed
 
 
+def _positive_rate(value: str) -> float:
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise argparse.ArgumentTypeError("must be a finite positive rate")
+    return rate
+
+
+def publish_transactions(args: argparse.Namespace) -> int:
+    from confluent_kafka import KafkaException, Producer
+
+    producer = Producer({
+        "bootstrap.servers": args.bootstrap_servers,
+        "message.timeout.ms": 10_000,
+    })
+    delivered = 0
+
+    def on_delivery(error, _message) -> None:
+        nonlocal delivered
+        if error is None:
+            delivered += 1
+
+    transactions = read_transactions(args.input)
+    started = time.monotonic()
+    try:
+        for index in range(args.limit):
+            producer.poll(0)
+            delay = started + index / args.rate - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            transaction = next(transactions, None)
+            if transaction is None:
+                break
+            payload = serialize_transaction(transaction).encode("utf-8")
+            try:
+                producer.produce(args.topic, value=payload, on_delivery=on_delivery)
+            except (BufferError, KafkaException):
+                # This send cannot contribute a successful delivery.
+                continue
+    finally:
+        transactions.close()
+        producer.flush(10)
+
+    elapsed = time.monotonic() - started
+    failed_or_undelivered = args.limit - delivered
+    actual_rate = delivered / elapsed if elapsed > 0 else 0.0
+    print(f"Target rate: {args.rate:g} messages/s")
+    print(f"Requested message limit: {args.limit}")
+    print(f"Successfully delivered: {delivered}")
+    print(f"Failed or undelivered: {failed_or_undelivered}")
+    print(f"Total elapsed time: {elapsed:.3f} seconds")
+    print(f"Actual delivery rate: {actual_rate:.3f} messages/s")
+    return int(failed_or_undelivered > 0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Preview Ethereum transactions from a Parquet dataset as JSON."
+        description="Preview or publish Ethereum transactions from Parquet."
     )
     parser.add_argument(
         "--input",
@@ -80,18 +137,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--limit",
         type=_non_negative_integer,
-        default=3,
-        help="maximum number of messages to print (default: 3)",
+        help="maximum number of messages (preview default: 3)",
     )
+    parser.add_argument("--preview", action="store_true", help="print JSON locally")
+    parser.add_argument("--rate", type=_positive_rate, help="target messages per second")
+    parser.add_argument("--bootstrap-servers", default="localhost:9092")
+    parser.add_argument("--topic", default="raw-tx-stream")
     return parser
 
 
-def main() -> None:
-    args = build_parser().parse_args()
-
-    for transaction in islice(read_transactions(args.input), args.limit):
-        print(serialize_transaction(transaction))
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.preview:
+        limit = 3 if args.limit is None else args.limit
+        for transaction in islice(read_transactions(args.input), limit):
+            print(serialize_transaction(transaction))
+        return 0
+    if args.limit is None or args.rate is None:
+        parser.error("Kafka publishing requires --limit and --rate")
+    return publish_transactions(args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        print(f"Replay error: {type(error).__name__}: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
