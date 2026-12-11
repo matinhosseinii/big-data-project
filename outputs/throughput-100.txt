@@ -1,0 +1,7 @@
+Command: python -m producer.replay --input ethereum_1.2M.parquet --limit 10000 --rate 100
+Target rate: 100 messages/s
+Requested message limit: 10000
+Successfully delivered: 10000
+Failed or undelivered: 0
+Total elapsed time: 99.991 seconds
+Actual delivery rate: 100.009 messages/s
