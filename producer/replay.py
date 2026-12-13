@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 
@@ -32,14 +33,29 @@ def read_transactions(
     input_path: str | Path,
     *,
     batch_size: int = 1_024,
+    sort_by_time: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    """Yield JSON-ready transactions in their original Parquet row order."""
+    """Yield JSON-ready transactions, optionally ordered by timestamp."""
     parquet_file = pq.ParquetFile(input_path)
 
-    for batch in parquet_file.iter_batches(
-        batch_size=batch_size,
-        columns=list(TRANSACTION_COLUMNS),
-    ):
+    if sort_by_time:
+        table = parquet_file.read(columns=list(TRANSACTION_COLUMNS))
+        table = table.append_column(
+            "_original_row_index",
+            pa.array(range(table.num_rows), type=pa.uint64()),
+        )
+        table = table.sort_by([
+            ("block_timestamp", "ascending"),
+            ("_original_row_index", "ascending"),
+        ]).drop(["_original_row_index"])
+        batches = table.to_batches(max_chunksize=batch_size)
+    else:
+        batches = parquet_file.iter_batches(
+            batch_size=batch_size,
+            columns=list(TRANSACTION_COLUMNS),
+        )
+
+    for batch in batches:
         for row in batch.to_pylist():
             block_timestamp = row["block_timestamp"]
             if not isinstance(block_timestamp, datetime):
@@ -91,7 +107,7 @@ def publish_transactions(args: argparse.Namespace) -> int:
         if error is None:
             delivered += 1
 
-    transactions = read_transactions(args.input)
+    transactions = read_transactions(args.input, sort_by_time=args.sort_by_time)
     started = time.monotonic()
     try:
         for index in range(args.limit):
@@ -140,6 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum number of messages (preview default: 3)",
     )
     parser.add_argument("--preview", action="store_true", help="print JSON locally")
+    parser.add_argument(
+        "--sort-by-time",
+        action="store_true",
+        help="replay transactions in chronological order",
+    )
     parser.add_argument("--rate", type=_positive_rate, help="target messages per second")
     parser.add_argument("--bootstrap-servers", default="127.0.0.1:9092")
     parser.add_argument("--topic", default="raw-tx-stream")
@@ -151,7 +172,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.preview:
         limit = 3 if args.limit is None else args.limit
-        for transaction in islice(read_transactions(args.input), limit):
+        transactions = read_transactions(args.input, sort_by_time=args.sort_by_time)
+        for transaction in islice(transactions, limit):
             print(serialize_transaction(transaction))
         return 0
     if args.limit is None or args.rate is None:
